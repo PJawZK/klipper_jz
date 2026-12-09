@@ -261,7 +261,8 @@ class SerialReader:
                       else completion.wait(deadline, expired))
         finally:
             self.pending_notifications.pop(nid, None)
-        if params is expired:
+        if (params is expired or (deadline is not None and params is not None
+                                  and params['#receive_time'] > deadline)):
             self._error("Timed out waiting for MCU acknowledgement")
         if params is None:
             self._error("Serial connection closed")
@@ -334,7 +335,7 @@ class SerialRetryCommand:
         try:
             self.serial.raw_send_wait_ack(cmd, 0, 0, cmd_queue, deadline)
             response = completion.wait(deadline)
-            if response is None:
+            if response is None or response['#receive_time'] > deadline:
                 raise error("Timed out waiting for '%s' response" % self.name)
             return response
         finally:
