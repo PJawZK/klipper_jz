@@ -237,6 +237,7 @@ class ToolHead:
         self.commanded_pos = [0., 0., 0., 0.]
         self._homing_reference = None
         self._homing_reference_rejected = False
+        self._homing_reference_end_time = -1.
         # Velocity and acceleration control
         self.max_velocity = config.getfloat('max_velocity', above=0.)
         self.max_accel = config.getfloat('max_accel', above=0.)
@@ -430,6 +431,7 @@ class ToolHead:
         self.check_homing_reference()
         # This experimental interface is restricted to MCU file output.
         if (not self.mcu.is_fileoutput() or self.printer.is_shutdown()
+                or self.printer.get_start_args().get("apiserver")
                 or self.kin.__class__.__module__ != "kinematics.corexy"
                 or axis not in (0, 1)):
             raise self.printer.command_error("Unsupported private homing reference")
@@ -475,6 +477,7 @@ class ToolHead:
                 self.check_homing_reference(ref)
                 ref.published = tuple(newpos)
                 ref.committed = True
+                self._homing_reference_end_time = self.print_time
                 self.printer.send_event("toolhead:set_position")
                 self.check_homing_reference(ref)
         except BaseException:
@@ -496,6 +499,12 @@ class ToolHead:
         pos = self.get_position(homing_ref=ref)
         pos[ref.axis] += distance
         self.move(pos, ref.speed, homing_ref=ref)
+
+    def get_homing_report_position(self, print_time):
+        if (self._homing_reference is not None or self._homing_reference_rejected
+                or print_time <= self._homing_reference_end_time):
+            return self.get_position()
+        return None
 
     def get_position(self, homing_ref=None):
         if homing_ref is not None:
