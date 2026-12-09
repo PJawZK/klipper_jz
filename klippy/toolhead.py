@@ -204,6 +204,36 @@ class DripModeEndSignal(Exception):
     pass
 
 # Main code to track events (and their timing) on the printer toolhead
+class HomingReference:
+    def __init__(self, toolhead, axis, limits):
+        self.toolhead = toolhead
+        self.axis = axis
+        self.limits = limits
+        self.published = tuple(toolhead.commanded_pos)
+        self.rail = toolhead.kin.rails[axis]
+        self.speed = self.rail.get_homing_info().speed
+        self.closing = False
+        self.in_move = False
+        self.committed = False
+
+    def check_position(self, pos):
+        axis = self.axis
+        lo, hi = self.limits
+        current = self.toolhead.commanded_pos
+        if (len(pos) != len(current) or not lo <= pos[axis] <= hi
+                or any(p != q for i, (p, q) in enumerate(zip(pos, current))
+                       if i != axis)):
+            raise self.toolhead.printer.command_error(
+                "Move outside private homing reference")
+
+    def check_move(self, pos, speed):
+        self.check_position(pos)
+        self.check_position(self.toolhead.commanded_pos)
+        if not 0. < speed <= self.speed:
+            raise self.toolhead.printer.command_error(
+                "Speed outside private homing reference")
+
+
 class ToolHead:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -214,6 +244,9 @@ class ToolHead:
         self.lookahead = LookAheadQueue(self)
         self.lookahead.set_flush_time(BUFFER_TIME_HIGH)
         self.commanded_pos = [0., 0., 0., 0.]
+        self._homing_reference = None
+        self._homing_reference_rejected = False
+        self._homing_reference_end_time = -1.
         # Velocity and acceleration control
         self.max_velocity = config.getfloat('max_velocity', above=0.)
         self.max_accel = config.getfloat('max_accel', above=0.)
@@ -451,22 +484,143 @@ class ToolHead:
             self.printer.invoke_shutdown("Exception in flush_handler")
         return self.reactor.NEVER
     # Movement commands
-    def get_position(self):
+    def check_homing_reference(self, ref=None):
+        if ref is None:
+            if self._homing_reference is None and not self._homing_reference_rejected:
+                return
+        elif ref is self._homing_reference and not self.printer.is_shutdown():
+            return
+        raise self.printer.command_error("Private homing reference blocks motion")
+
+    def check_homing_command(self, command):
+        if command == "M112" or self.printer.is_shutdown():
+            return
+        if (self._homing_reference_rejected
+                and command in ("STATUS", "RESTART", "FIRMWARE_RESTART")):
+            return
+        self.check_homing_reference()
+
+    def begin_homing_reference(self, axis, limits):
+        self.check_homing_reference()
+        # This experimental interface is restricted to MCU file output.
+        if (not self.mcu.is_fileoutput() or self.printer.is_shutdown()
+                or self.printer.get_start_args().get("apiserver")
+                or self.kin.__class__.__module__ != "kinematics.corexy"
+                or axis not in (0, 1)):
+            raise self.printer.command_error("Unsupported private homing reference")
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        if sd is not None and (sd.is_active() or sd.current_file is not None):
+            raise self.printer.command_error("Virtual SD print pending or active")
+        lo, hi = limits
+        if (not all(math.isfinite(x) for x in (lo, hi))
+                or not lo <= self.commanded_pos[axis] <= hi or not lo < hi):
+            raise self.printer.command_error("Invalid private homing limits")
+        ref = HomingReference(self, axis, (lo, hi))
+        self._homing_reference = ref
+        try:
+            self.wait_moves()
+            self.check_homing_reference(ref)
+            self.kin.clear_homing_state("xy"[axis])
+        except BaseException:
+            self.printer.invoke_shutdown("Unable to begin private homing")
+            raise
+        return ref
+
+    def finish_homing_reference(self, ref, position=None):
+        if (ref is None or ref is not self._homing_reference
+                or ref.closing or ref.in_move):
+            raise self.printer.command_error("Private homing reference is busy or unknown")
+        ref.closing = True
+        previous = ref.published
+        try:
+            if position is None:
+                self.kin.clear_homing_state("xy"[ref.axis])
+                self._homing_reference_rejected = True
+                if self.printer.is_shutdown():
+                    return
+                self._set_position(ref.published, ())
+            else:
+                self.check_homing_reference(ref)
+                lo, hi = ref.rail.get_range()
+                if not lo <= position <= hi:
+                    raise self.printer.command_error("Verified reference outside rail")
+                newpos = list(self.commanded_pos)
+                newpos[ref.axis] = position
+                self._set_position(newpos, (ref.axis,))
+                self.check_homing_reference(ref)
+                ref.published = tuple(newpos)
+                ref.committed = True
+                self._homing_reference_end_time = self.print_time
+                self.printer.send_event("toolhead:set_position")
+                self.check_homing_reference(ref)
+        except BaseException:
+            ref.published = previous
+            ref.committed = False
+            try:
+                self.kin.clear_homing_state("xy"[ref.axis])
+            finally:
+                self.printer.invoke_shutdown("Unable to close private homing reference")
+            raise
+        self._homing_reference = None
+
+    def release_homing_reference(self, ref, distance, budget):
+        self.check_homing_reference(ref)
+        if ref is None or ref.in_move or ref.closing:
+            raise self.printer.command_error("Private homing reference is busy or unknown")
+        if not math.isfinite(budget) or not 0. < abs(distance) <= budget:
+            raise self.printer.command_error("Release outside private homing budget")
+        pos = self.get_position(homing_ref=ref)
+        pos[ref.axis] += distance
+        self.move(pos, ref.speed, homing_ref=ref)
+
+    def get_homing_report_position(self, print_time):
+        if (self._homing_reference is not None or self._homing_reference_rejected
+                or print_time <= self._homing_reference_end_time):
+            return self.get_position()
+        return None
+
+    def get_position(self, homing_ref=None):
+        if homing_ref is not None:
+            self.check_homing_reference(homing_ref)
+        elif self._homing_reference is not None:
+            return list(self._homing_reference.published)
         return list(self.commanded_pos)
-    def set_position(self, newpos, homing_axes=()):
+    def set_position(self, newpos, homing_axes=(), homing_ref=None):
+        self.check_homing_reference(homing_ref)
+        if homing_ref is not None:
+            # CoreXY inverse conversion can introduce roundoff in fixed axes.
+            pos = list(self.commanded_pos)
+            axis = homing_ref.axis
+            lo, hi = homing_ref.limits
+            value = newpos[axis]
+            if (len(newpos) != len(pos) or not lo - 1.e-9 <= value <= hi + 1.e-9
+                    or any(not math.isclose(p, q, rel_tol=0., abs_tol=1.e-9)
+                           for i, (p, q) in enumerate(zip(pos, newpos)) if i != axis)):
+                raise self.printer.command_error("Halt outside private homing reference")
+            pos[axis] = min(hi, max(lo, value))
+            self._set_position(pos, ())
+            return
+        self._set_position(newpos, homing_axes)
+        self.printer.send_event("toolhead:set_position")
+    def _set_position(self, newpos, homing_axes):
         self.flush_step_generation()
         ffi_main, ffi_lib = chelper.get_ffi()
         ffi_lib.trapq_set_position(self.trapq, self.print_time,
                                    newpos[0], newpos[1], newpos[2])
         self.commanded_pos[:] = newpos
         self.kin.set_position(newpos, homing_axes)
-        self.printer.send_event("toolhead:set_position")
-    def move(self, newpos, speed):
+    def move(self, newpos, speed, homing_ref=None):
+        self.check_homing_reference(homing_ref)
+        if homing_ref is not None:
+            homing_ref.check_move(newpos, speed)
         move = Move(self, self.commanded_pos, newpos, speed)
         if not move.move_d:
             return
         if move.is_kinematic_move:
-            self.kin.check_move(move)
+            if homing_ref is None:
+                self.kin.check_move(move)
+            else:
+                self.kin.check_move(move, homing_ref)
         if move.axes_d[3]:
             self.extruder.check_move(move)
         self.commanded_pos[:] = move.end_pos
@@ -493,6 +647,7 @@ class ToolHead:
                 break
             eventtime = self.reactor.pause(eventtime + 0.100)
     def set_extruder(self, extruder, extrude_pos):
+        self.check_homing_reference()
         self.extruder = extruder
         self.commanded_pos[3] = extrude_pos
     def get_extruder(self):
@@ -514,7 +669,10 @@ class ToolHead:
             self.note_mcu_movequeue_activity(npt + self.kin_flush_delay,
                                              set_step_gen_time=True)
             self._advance_move_time(npt)
-    def drip_move(self, newpos, speed, drip_completion):
+    def drip_move(self, newpos, speed, drip_completion, homing_ref=None):
+        self.check_homing_reference(homing_ref)
+        if homing_ref is not None:
+            homing_ref.check_move(newpos, speed)
         self.dwell(self.kin_flush_delay)
         # Transition from "NeedPrime"/"Priming"/main state to "Drip" state
         self.lookahead.flush()
@@ -527,7 +685,7 @@ class ToolHead:
         self.drip_completion = drip_completion
         # Submit move
         try:
-            self.move(newpos, speed)
+            self.move(newpos, speed, homing_ref)
         except self.printer.command_error as e:
             self.reactor.update_timer(self.flush_timer, self.reactor.NOW)
             self.flush_step_generation()
@@ -562,11 +720,14 @@ class ToolHead:
         print_time = self.print_time
         estimated_print_time = self.mcu.estimated_print_time(eventtime)
         res = dict(self.kin.get_status(eventtime))
+        ref = self._homing_reference
+        if ref is not None and not ref.committed:
+            res["homed_axes"] = res["homed_axes"].replace("xy"[ref.axis], "")
         res.update({ 'print_time': print_time,
                      'stalls': self.print_stall,
                      'estimated_print_time': estimated_print_time,
                      'extruder': self.extruder.get_name(),
-                     'position': self.Coord(*self.commanded_pos),
+                     'position': self.Coord(*self.get_position()),
                      'max_velocity': self.max_velocity,
                      'max_accel': self.max_accel,
                      'minimum_cruise_ratio': self.min_cruise_ratio,

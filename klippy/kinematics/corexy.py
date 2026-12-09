@@ -43,6 +43,10 @@ class CoreXYKinematics:
             rail.set_position(newpos)
             if i in homing_axes:
                 self.limits[i] = rail.get_range()
+    def clear_homing_state(self, clear_axes):
+        for i, axis in enumerate("xyz"):
+            if axis in clear_axes:
+                self.limits[i] = (1.0, -1.0)
     def note_z_not_homed(self):
         # Helper for Safe Z Home
         self.limits[2] = (1.0, -1.0)
@@ -64,26 +68,29 @@ class CoreXYKinematics:
             homing_state.home_rails([rail], forcepos, homepos)
     def _motor_off(self, print_time):
         self.limits = [(1.0, -1.0)] * 3
-    def _check_endstops(self, move):
+    def _check_endstops(self, move, limits):
         end_pos = move.end_pos
         for i in (0, 1, 2):
             if (move.axes_d[i]
-                and (end_pos[i] < self.limits[i][0]
-                     or end_pos[i] > self.limits[i][1])):
-                if self.limits[i][0] > self.limits[i][1]:
+                and (end_pos[i] < limits[i][0]
+                     or end_pos[i] > limits[i][1])):
+                if limits[i][0] > limits[i][1]:
                     raise move.move_error("Must home axis first")
                 raise move.move_error()
-    def check_move(self, move):
+    def check_move(self, move, homing_ref=None):
         limits = self.limits
+        if homing_ref is not None:
+            limits = list(limits)
+            limits[homing_ref.axis] = homing_ref.limits
         xpos, ypos = move.end_pos[:2]
         if (xpos < limits[0][0] or xpos > limits[0][1]
             or ypos < limits[1][0] or ypos > limits[1][1]):
-            self._check_endstops(move)
+            self._check_endstops(move, limits)
         if not move.axes_d[2]:
             # Normal XY move - use defaults
             return
         # Move with Z - update velocity and accel for slower Z axis
-        self._check_endstops(move)
+        self._check_endstops(move, limits)
         z_ratio = move.move_d / abs(move.axes_d[2])
         move.limit_speed(
             self.max_z_velocity * z_ratio, self.max_z_accel * z_ratio)

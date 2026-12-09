@@ -208,6 +208,9 @@ class GCodeDispatch:
             # Invoke handler for command
             handler = self.gcode_handlers.get(cmd, self.cmd_default)
             try:
+                toolhead = self.printer.lookup_object("toolhead", None)
+                if toolhead is not None:
+                    toolhead.check_homing_command(cmd)
                 handler(gcmd)
             except self.error as e:
                 self._respond_error(str(e))
