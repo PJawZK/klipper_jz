@@ -106,13 +106,27 @@ class HomingMove:
         if ref is not None:
             if ref.in_move or ref.closing:
                 raise self.printer.command_error("Private homing reference is busy")
+            pos = self._position()
+            ref.check_move(movepos, speed)
+            direction = 1 if movepos[ref.axis] > pos[ref.axis] else -1
+            first_direction = 1 if ref.rail.get_homing_info().positive_dir else -1
+            if (movepos[ref.axis] == pos[ref.axis] or ref.seek_count >= 2
+                    or (ref.seek_count == 0 and direction != first_direction)
+                    or (ref.seek_count == 1
+                        and (not ref.released or direction == ref.seek_direction))):
+                raise self.printer.command_error("Invalid private homing seek order")
             ref.in_move = True
         try:
             try:
-                return self._homing_move(movepos, speed, probe_pos,
-                                         triggered, check_triggered)
+                result = self._homing_move(movepos, speed, probe_pos,
+                                           triggered, check_triggered)
             finally:
                 self._finish_cleanup()
+            if ref is not None:
+                ref.seek_direction = direction
+                ref.seek_count += 1
+                ref.released = False
+            return result
         finally:
             if ref is not None:
                 ref.in_move = False
