@@ -201,6 +201,13 @@ class PrinterMotionReport:
         self.printer.get_reactor().register_callback(self._dump_shutdown)
     # Status reporting
     def get_status(self, eventtime):
+        toolhead = self.printer.lookup_object("toolhead", None)
+        if toolhead is not None:
+            mcu = self.printer.lookup_object("mcu")
+            pos = toolhead.get_homing_report_position(mcu.estimated_print_time(eventtime))
+            if pos is not None:
+                return dict(self.last_status, live_position=toolhead.Coord(*pos),
+                            live_velocity=0., live_extruder_velocity=0.)
         if eventtime < self.next_status_time or not self.trapqs:
             return self.last_status
         self.next_status_time = eventtime + STATUS_REFRESH_TIME
