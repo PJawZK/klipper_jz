@@ -208,6 +208,9 @@ class HomingReference:
         self.closing = False
         self.in_move = False
         self.committed = False
+        self.seek_direction = 0
+        self.seek_count = 0
+        self.released = False
 
     def check_position(self, pos):
         axis = self.axis
@@ -420,7 +423,7 @@ class ToolHead:
         raise self.printer.command_error("Private homing reference blocks motion")
 
     def check_homing_command(self, command):
-        if command == "M112" or self.printer.is_shutdown():
+        if command in ("M112", "STATUS", "M115") or self.printer.is_shutdown():
             return
         if (self._homing_reference_rejected
                 and command in ("STATUS", "RESTART", "FIRMWARE_RESTART")):
@@ -457,6 +460,8 @@ class ToolHead:
         if (ref is None or ref is not self._homing_reference
                 or ref.closing or ref.in_move):
             raise self.printer.command_error("Private homing reference is busy or unknown")
+        if position is not None and ref.seek_count != 2:
+            raise self.printer.command_error("Private homing requires two completed seeks")
         ref.closing = True
         previous = ref.published
         try:
@@ -494,11 +499,14 @@ class ToolHead:
         self.check_homing_reference(ref)
         if ref is None or ref.in_move or ref.closing:
             raise self.printer.command_error("Private homing reference is busy or unknown")
+        if not ref.seek_direction or ref.released or distance * ref.seek_direction >= 0.:
+            raise self.printer.command_error("Release must oppose the completed seek")
         if not math.isfinite(budget) or not 0. < abs(distance) <= budget:
             raise self.printer.command_error("Release outside private homing budget")
         pos = self.get_position(homing_ref=ref)
         pos[ref.axis] += distance
         self.move(pos, ref.speed, homing_ref=ref)
+        ref.released = True
 
     def get_homing_report_position(self, print_time):
         if (self._homing_reference is not None or self._homing_reference_rejected

@@ -239,7 +239,8 @@ class PrinterMotionReport:
             pos = toolhead.get_homing_report_position(mcu.estimated_print_time(eventtime))
             if pos is not None:
                 return dict(self.last_status, live_position=toolhead.Coord(pos),
-                            live_velocity=0., live_extruder_velocity=0.)
+                            live_velocity=None, live_extruder_velocity=None,
+                            private_reference=True)
         if eventtime < self.next_status_time or not self.dtrapqs:
             return self.last_status
         self.next_status_time = eventtime + STATUS_REFRESH_TIME
