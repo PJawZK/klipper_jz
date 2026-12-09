@@ -114,6 +114,7 @@ class VirtualSD:
             while self.work_timer is not None and not self.cmd_from_sd:
                 self.reactor.pause(self.reactor.monotonic() + .001)
     def do_resume(self):
+        self.printer.lookup_object('toolhead').check_homing_reference()
         if self.work_timer is not None:
             raise self.gcode.error("SD busy")
         self.must_pause_work = False
@@ -175,6 +176,7 @@ class VirtualSD:
             filename = filename[1:]
         self._load_file(gcmd, filename)
     def _load_file(self, gcmd, filename, check_subdirs=False):
+        self.printer.lookup_object('toolhead').check_homing_reference()
         files = self.get_file_list(check_subdirs)
         flist = [f[0] for f in files]
         files_by_lower = { fname.lower(): fname for fname, fsize in files }

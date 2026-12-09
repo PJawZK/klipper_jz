@@ -36,19 +36,24 @@ class StepperPosition:
 
 # Implementation of homing/probing moves
 class HomingMove:
-    def __init__(self, printer, endstops, toolhead=None):
+    def __init__(self, printer, endstops, toolhead=None, homing_ref=None):
         self.printer = printer
         self.endstops = endstops
         if toolhead is None:
             toolhead = printer.lookup_object('toolhead')
         self.toolhead = toolhead
+        self._homing_ref = homing_ref
         self.stepper_positions = []
         self._armed_endstops = []
         self._cleanup = []
+    def _position(self):
+        if self._homing_ref is None:
+            return self.toolhead.get_position()
+        return self.toolhead.get_position(homing_ref=self._homing_ref)
     def get_mcu_endstops(self):
         return [es for es, name in self.endstops]
     def _calc_endstop_rate(self, mcu_endstop, movepos, speed):
-        startpos = self.toolhead.get_position()
+        startpos = self._position()
         axes_d = [mp - sp for mp, sp in zip(movepos, startpos)]
         move_d = math.sqrt(sum([d*d for d in axes_d[:3]]))
         move_t = move_d / speed
@@ -65,7 +70,7 @@ class HomingMove:
         for stepper in kin.get_steppers():
             sname = stepper.get_name()
             kin_spos[sname] += offsets.get(sname, 0) * stepper.get_step_dist()
-        thpos = self.toolhead.get_position()
+        thpos = self._position()
         return list(kin.calc_position(kin_spos))[:3] + thpos[3:]
     def add_cleanup(self, callback):
         self._cleanup.append(callback)
@@ -94,12 +99,30 @@ class HomingMove:
             raise self.printer.command_error(str(failed))
     def homing_move(self, movepos, speed, probe_pos=False,
                     triggered=True, check_triggered=True):
+        ref = self._homing_ref
+        check_ref = getattr(self.toolhead, "check_homing_reference", None)
+        if check_ref is not None:
+            check_ref(ref)
+        if ref is not None:
+            if ref.in_move or ref.closing:
+                raise self.printer.command_error("Private homing reference is busy")
+            ref.in_move = True
         try:
-            return self._homing_move(movepos, speed, probe_pos,
-                                     triggered, check_triggered)
+            try:
+                return self._homing_move(movepos, speed, probe_pos,
+                                         triggered, check_triggered)
+            finally:
+                self._finish_cleanup()
         finally:
-            self._finish_cleanup()
+            if ref is not None:
+                ref.in_move = False
     def _homing_move(self, movepos, speed, probe_pos, triggered, check_triggered):
+        if self._homing_ref is not None:
+            self.toolhead.check_homing_reference(self._homing_ref)
+            if (not probe_pos or not triggered or not check_triggered
+                    or self.endstops != self._homing_ref.rail.get_endstops()):
+                raise self.printer.command_error("Invalid private homing move")
+            self._homing_ref.check_move(movepos, speed)
         # Notify start of homing/probing move
         self.printer.send_event("homing:homing_move_begin", self)
         # Note start location
@@ -114,6 +137,8 @@ class HomingMove:
         print_time = self.toolhead.get_last_move_time()
         endstop_triggers = []
         for mcu_endstop, name in self.endstops:
+            if self._homing_ref is not None:
+                self.toolhead.check_homing_reference(self._homing_ref)
             rest_time = self._calc_endstop_rate(mcu_endstop, movepos, speed)
             self._armed_endstops.append(mcu_endstop)
             wait = mcu_endstop.home_start(print_time, ENDSTOP_SAMPLE_TIME,
@@ -125,7 +150,11 @@ class HomingMove:
         # Issue move
         error = None
         try:
-            self.toolhead.drip_move(movepos, speed, all_endstop_trigger)
+            if self._homing_ref is None:
+                self.toolhead.drip_move(movepos, speed, all_endstop_trigger)
+            else:
+                self.toolhead.drip_move(movepos, speed, all_endstop_trigger,
+                                        homing_ref=self._homing_ref)
         except self.printer.command_error as e:
             error = "Error during homing move: %s" % (str(e),)
         # Wait for endstops to trigger
@@ -165,7 +194,10 @@ class HomingMove:
                 halt_kin_spos = {s.get_name(): s.get_commanded_position()
                                  for s in kin.get_steppers()}
                 haltpos = self.calc_toolhead_pos(halt_kin_spos, over_steps)
-        self.toolhead.set_position(haltpos)
+        if self._homing_ref is None:
+            self.toolhead.set_position(haltpos)
+        else:
+            self.toolhead.set_position(haltpos, homing_ref=self._homing_ref)
         self._finish_cleanup()
         # Signal homing/probing move complete
         try:

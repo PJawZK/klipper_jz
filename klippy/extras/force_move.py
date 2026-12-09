@@ -56,6 +56,7 @@ class ForceMove:
             raise self.printer.config_error("Unknown stepper %s" % (name,))
         return self.steppers[name]
     def _force_enable(self, stepper):
+        self.printer.lookup_object('toolhead').check_homing_reference()
         toolhead = self.printer.lookup_object('toolhead')
         print_time = toolhead.get_last_move_time()
         stepper_enable = self.printer.lookup_object('stepper_enable')
@@ -75,6 +76,7 @@ class ForceMove:
             enable.motor_disable(print_time)
             toolhead.dwell(STALL_TIME)
     def manual_move(self, stepper, dist, speed, accel=0.):
+        self.printer.lookup_object('toolhead').check_homing_reference()
         toolhead = self.printer.lookup_object('toolhead')
         toolhead.flush_step_generation()
         prev_sk = stepper.set_stepper_kinematics(self.stepper_kinematics)
