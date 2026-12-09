@@ -144,6 +144,7 @@ class MCU_stepper:
     def get_dir_inverted(self):
         return self._invert_dir, self._orig_invert_dir
     def set_dir_inverted(self, invert_dir):
+        self._counter_epoch = getattr(self, "_counter_epoch", 0) + 1
         invert_dir = not not invert_dir
         if invert_dir == self._invert_dir:
             return
@@ -191,6 +192,7 @@ class MCU_stepper:
     def get_stepper_kinematics(self):
         return self._stepper_kinematics
     def set_stepper_kinematics(self, sk):
+        self._counter_epoch = getattr(self, "_counter_epoch", 0) + 1
         old_sk = self._stepper_kinematics
         mcu_pos = 0
         if old_sk is not None:
@@ -201,18 +203,28 @@ class MCU_stepper:
         self.set_trapq(self._trapq)
         self._set_mcu_position(mcu_pos)
         return old_sk
-    def note_homing_end(self):
+    def get_counter_provenance(self):
+        serial = self._get_position_cmd._serial
+        return (serial.connection_epoch, getattr(self, "_counter_epoch", 0))
+    def note_homing_end(self, deadline=None):
         ffi_main, ffi_lib = chelper.get_ffi()
         ret = ffi_lib.stepcompress_reset(self._stepqueue, 0)
         if ret:
             raise error("Internal error in stepcompress")
         data = (self._reset_cmd_tag, self._oid, 0)
         ffi_lib.syncemitter_queue_msg(self._syncemitter, 0, data, len(data))
-        self._query_mcu_position()
-    def _query_mcu_position(self):
+        self._query_mcu_position(deadline)
+    def _query_mcu_position(self, deadline=None):
         if self._mcu.is_fileoutput():
             return
-        params = self._get_position_cmd.send([self._oid])
+        try:
+            if deadline is None:
+                params = self._get_position_cmd.send([self._oid])
+            else:
+                params = self._get_position_cmd.send_bounded([self._oid], deadline)
+        except Exception:
+            self._counter_epoch = getattr(self, "_counter_epoch", 0) + 1
+            raise
         last_pos = params['pos']
         if self._invert_dir:
             last_pos = -last_pos

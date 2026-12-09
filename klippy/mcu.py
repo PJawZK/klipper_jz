@@ -101,6 +101,13 @@ class CommandQueryWrapper:
     def send(self, data=(), minclock=0, reqclock=0, retry=True):
         return self._do_send([self._cmd.encode(data)], minclock, reqclock,
                              retry)
+    def send_bounded(self, data, deadline):
+        cmd = self._cmd.encode(data)
+        helper = serialhdl.SerialRetryCommand(self._serial, self._response, self._oid)
+        try:
+            return helper.get_response_once(cmd, self._cmd_queue, deadline)
+        except serialhdl.error as e:
+            raise self._error(str(e))
     def send_with_preface(self, preface_cmd, preface_data=(), data=(),
                           minclock=0, reqclock=0, retry=True):
         cmds = [preface_cmd._cmd.encode(preface_data), self._cmd.encode(data)]
@@ -123,11 +130,11 @@ class CommandWrapper:
     def send(self, data=(), minclock=0, reqclock=0):
         cmd = self._cmd.encode(data)
         self._serial.raw_send(cmd, minclock, reqclock, self._cmd_queue)
-    def send_wait_ack(self, data=(), minclock=0, reqclock=0):
+    def send_wait_ack(self, data=(), minclock=0, reqclock=0, deadline=None):
         cmd = self._cmd.encode(data)
         try:
             self._serial.raw_send_wait_ack(cmd, minclock, reqclock,
-                                           self._cmd_queue)
+                                           self._cmd_queue, deadline)
         except serialhdl.error as e:
             raise self._error(str(e))
     def get_command_tag(self):
@@ -276,10 +283,12 @@ class MCU_trsync:
         self._trigger_completion = None
         if self._mcu.is_fileoutput():
             return self.REASON_ENDSTOP_HIT
-        params = self._trsync_query_cmd.send([self._oid,
-                                              self.REASON_HOST_REQUEST])
+        reactor = self._mcu.get_printer().get_reactor()
+        deadline = reactor.monotonic() + RetryAsyncCommand.TIMEOUT_TIME
+        params = self._trsync_query_cmd.send_bounded(
+            [self._oid, self.REASON_HOST_REQUEST], deadline)
         for s in self._steppers:
-            s.note_homing_end()
+            s.note_homing_end(deadline)
         return params['trigger_reason']
 
 TRSYNC_TIMEOUT = 0.025
@@ -290,6 +299,7 @@ class TriggerDispatch:
         self._mcu = mcu
         self._trigger_completion = None
         self._started = []
+        self.stop_results = []
         ffi_main, ffi_lib = chelper.get_ffi()
         self._trdispatch = ffi_main.gc(ffi_lib.trdispatch_alloc(), ffi_lib.free)
         self._trsyncs = [MCU_trsync(mcu, self._trdispatch)]
@@ -335,17 +345,28 @@ class TriggerDispatch:
         etrsync.set_home_end_time(end_time)
         if self._mcu.is_fileoutput():
             self._trigger_completion.complete(True)
-        self._trigger_completion.wait()
+        reactor = self._mcu.get_printer().get_reactor()
+        now = reactor.monotonic()
+        remaining = max(0., end_time - self._mcu.estimated_print_time(now))
+        deadline = now + remaining + RetryAsyncCommand.TIMEOUT_TIME
+        expired = object()
+        if self._trigger_completion.wait(deadline, expired) is expired:
+            raise self._mcu.get_printer().command_error("Homing trigger wait timed out")
     def stop(self):
         ffi_main, ffi_lib = chelper.get_ffi()
         ffi_lib.trdispatch_stop(self._trdispatch)
         started, self._started = self._started, []
         res = []
+        if started:
+            self.stop_results = []
         failure = None
         for trsync in started:
             try:
-                res.append(trsync.stop())
+                reason = trsync.stop()
+                res.append(reason)
+                self.stop_results.append((trsync.get_mcu().get_name(), reason, None))
             except Exception as e:
+                self.stop_results.append((trsync.get_mcu().get_name(), None, str(e)))
                 if failure is None:
                     failure = e
                 logging.exception("MCU homing synchronizer stop failed")
@@ -435,7 +456,9 @@ class MCU_endstop:
             if self._mcu.is_fileoutput():
                 self._home_cmd.send(disable)
             else:
-                self._home_cmd.send_wait_ack(disable)
+                reactor = self._mcu.get_printer().get_reactor()
+                deadline = reactor.monotonic() + RetryAsyncCommand.TIMEOUT_TIME
+                self._home_cmd.send_wait_ack(disable, deadline=deadline)
         finally:
             reason = self._dispatch.stop()
             if state != "armed" or reason >= MCU_trsync.REASON_COMMS_TIMEOUT:
