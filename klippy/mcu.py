@@ -294,6 +294,7 @@ class MCU_endstop:
         self._home_cmd = self._query_cmd = None
         self._mcu.register_config_callback(self._build_config)
         self._rest_ticks = 0
+        self._home_state = "idle"
         self._dispatch = TriggerDispatch(mcu)
     def get_mcu(self):
         return self._mcu
@@ -324,7 +325,9 @@ class MCU_endstop:
         clock = self._mcu.print_time_to_clock(print_time)
         rest_ticks = self._mcu.print_time_to_clock(print_time+rest_time) - clock
         self._rest_ticks = rest_ticks
+        self._home_state = "dispatch starting"
         trigger_completion = self._dispatch.start(print_time)
+        self._home_state = "armed"
         self._home_cmd.send(
             [self._oid, clock, self._mcu.seconds_to_clock(sample_time),
              sample_count, rest_ticks, triggered ^ self._invert,
@@ -334,10 +337,13 @@ class MCU_endstop:
     def home_wait(self, home_end_time):
         self._dispatch.wait_end(home_end_time)
         self._home_cmd.send([self._oid, 0, 0, 0, 0, 0, 0, 0])
+        self._home_state = "dispatch stopping"
         res = self._dispatch.stop()
+        self._home_state = "idle"
         if res >= MCU_trsync.REASON_COMMS_TIMEOUT:
-            cmderr = self._mcu.get_printer().command_error
-            raise cmderr("Communication timeout during homing")
+            printer = self._mcu.get_printer()
+            printer.invoke_shutdown("Communication timeout during homing")
+            raise printer.command_error("Communication timeout during homing")
         if res != MCU_trsync.REASON_ENDSTOP_HIT:
             return 0.
         if self._mcu.is_fileoutput():
@@ -345,6 +351,22 @@ class MCU_endstop:
         params = self._query_cmd.send([self._oid])
         next_clock = self._mcu.clock32_to_clock64(params['next_clock'])
         return self._mcu.clock_to_print_time(next_clock - self._rest_ticks)
+    def home_cancel(self):
+        state = self._home_state
+        if state == "idle":
+            return
+        self._home_state = "idle"
+        try:
+            disable = [self._oid, 0, 0, 0, 0, 0, 0, 0]
+            if self._mcu.is_fileoutput():
+                self._home_cmd.send(disable)
+            else:
+                self._home_cmd.send_wait_ack(disable)
+        finally:
+            if (state != "armed"
+                    or self._dispatch.stop() >= MCU_trsync.REASON_COMMS_TIMEOUT):
+                raise self._mcu.get_printer().command_error(
+                    "Endstop dispatch cancellation could not be confirmed")
     def query_endstop(self, print_time):
         clock = self._mcu.print_time_to_clock(print_time)
         if self._mcu.is_fileoutput():
