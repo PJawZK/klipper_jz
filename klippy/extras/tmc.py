@@ -583,8 +583,6 @@ class TMCVirtualPinHelper:
             self.diag_pin = config.get('diag_pin', None)
             self.diag_pin_field = None
         self.mcu_endstop = None
-        self._dirty_regs = collections.OrderedDict()
-        self._prev_state = collections.OrderedDict()
         # Register virtual_endstop pin
         name_parts = config.get_name().split()
         ppins = self.printer.lookup_object("pins")
@@ -601,55 +599,58 @@ class TMCVirtualPinHelper:
         # Setup for sensorless homing
         self.printer.register_event_handler("homing:homing_move_begin",
                                             self.handle_homing_move_begin)
-        self.printer.register_event_handler("homing:homing_move_end",
-                                            self.handle_homing_move_end)
         self.mcu_endstop = ppins.setup_pin('endstop', self.diag_pin)
         return self.mcu_endstop
-    def _set_field(self, field_name, value):
-        self._prev_state[field_name] = self.fields.get_field(field_name)
-        reg_name = self.fields.lookup_register(field_name)
-        self._dirty_regs[reg_name] = self.fields.set_field(field_name, value)
-    def _send_fields(self):
-        for reg, val in self._dirty_regs.items():
-            self.mcu_tmc.set_register(reg, val)
-        self._dirty_regs.clear()
     def handle_homing_move_begin(self, hmove):
         if self.mcu_endstop not in hmove.get_mcu_endstops():
             return
+        restore = {}
+        setup = {}
+        attempted = set()
+        def set_field(field, value):
+            reg = self.fields.lookup_register(field)
+            restore.setdefault(field, self.fields.get_field(field))
+            setup[reg] = self.fields.set_field(field, value)
+        hmove.add_cleanup(lambda: self._restore_homing_registers(restore, attempted))
         sg4_thrs = 0
         if self.fields.lookup_register("sg4_thrs", None) is not None:
             sg4_thrs = self.fields.get_field("sg4_thrs")
-        # Enable/disable stealthchop
-        reg = self.fields.lookup_register("en_pwm_mode", None)
-        if reg is None:
-            # On "stallguard4" drivers, "stealthchop" must be enabled
-            self._set_field("tpwmthrs", 0)
-            self._set_field("en_spreadcycle", 0)
+        if self.fields.lookup_register("en_pwm_mode", None) is None:
+            # On StallGuard4 drivers, enable stealthChop.
+            set_field("tpwmthrs", 0)
+            set_field("en_spreadcycle", 0)
         elif sg4_thrs:
             # TMC2240 using SG4, "stealthchop" must be enabled
-            self._set_field("en_pwm_mode", 1)
-            self._set_field("tpwmthrs", 0)
-            self._set_field(self.diag_pin_field, 1)
+            set_field("en_pwm_mode", 1)
+            set_field("tpwmthrs", 0)
+            set_field(self.diag_pin_field, 1)
         else:
-            # On earlier drivers, "stealthchop" must be disabled
-            self._set_field("en_pwm_mode", 0)
-            self._set_field(self.diag_pin_field, 1)
-        # Enable tcoolthrs (if not already)
+            set_field("en_pwm_mode", 0)
+            set_field(self.diag_pin_field, 1)
         if self.fields.get_field("tcoolthrs") == 0:
-            self._set_field("tcoolthrs", 0xfffff)
-        # Disable thigh
-        reg = self.fields.lookup_register("thigh", None)
-        if reg is not None:
-            self._set_field("thigh", 0)
-        self._send_fields()
-    def handle_homing_move_end(self, hmove):
-        if self.mcu_endstop not in hmove.get_mcu_endstops():
-            return
-        # Restore previous state
-        for field, val in list(self._prev_state.items()):
-            self._set_field(field, val)
-        self._send_fields()
-        self._prev_state.clear()
+            set_field("tcoolthrs", 0xfffff)
+        if self.fields.lookup_register("thigh", None) is not None:
+            set_field("thigh", 0)
+        for reg, value in setup.items():
+            attempted.add(reg)
+            self.mcu_tmc.set_register(reg, value)
+    def _restore_homing_registers(self, restore, attempted):
+        registers = {}
+        for field, value in restore.items():
+            reg = self.fields.lookup_register(field)
+            registers[reg] = self.fields.set_field(field, value)
+        failed = None
+        for reg, value in registers.items():
+            if reg not in attempted:
+                continue
+            try:
+                self.mcu_tmc.set_register(reg, value)
+            except Exception as e:
+                logging.exception("Unable to restore TMC homing register %s", reg)
+                failed = e
+        if failed is not None:
+            raise failed
+
 
 
 ######################################################################

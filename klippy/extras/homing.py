@@ -50,6 +50,8 @@ class HomingMove:
             toolhead = printer.lookup_object('toolhead')
         self.toolhead = toolhead
         self.stepper_positions = []
+        self._armed_endstops = []
+        self._cleanup = []
     def get_mcu_endstops(self):
         return [es for es, name in self.endstops]
     def _calc_endstop_rate(self, mcu_endstop, movepos, speed):
@@ -74,8 +76,39 @@ class HomingMove:
         cpos = kin.calc_position(kin_spos)
         return [cp if cp is not None else tp
                 for cp, tp in zip(cpos, thpos[:3])] + thpos[3:]
+    def add_cleanup(self, callback):
+        self._cleanup.append(callback)
+    def _finish_cleanup(self):
+        failed = None
+        for endstop in reversed(self._armed_endstops):
+            try:
+                cancel = getattr(endstop, "home_cancel", None)
+                if cancel is None:
+                    raise self.printer.command_error(
+                        "Interrupted endstop does not support cancellation")
+                cancel()
+            except Exception as e:
+                logging.exception("Homing endstop cancellation failed")
+                failed = e
+        self._armed_endstops.clear()
+        for callback in reversed(self._cleanup):
+            try:
+                callback()
+            except Exception as e:
+                logging.exception("Homing cleanup failed")
+                failed = e
+        self._cleanup.clear()
+        if failed is not None:
+            self.printer.invoke_shutdown("Homing cleanup could not be confirmed")
+            raise self.printer.command_error(str(failed))
     def homing_move(self, movepos, speed, probe_pos=False,
                     triggered=True, check_triggered=True):
+        try:
+            return self._homing_move(movepos, speed, probe_pos,
+                                     triggered, check_triggered)
+        finally:
+            self._finish_cleanup()
+    def _homing_move(self, movepos, speed, probe_pos, triggered, check_triggered):
         # Notify start of homing/probing move
         self.printer.send_event("homing:homing_move_begin", self)
         # Note start location
@@ -91,6 +124,7 @@ class HomingMove:
         endstop_triggers = []
         for mcu_endstop, name in self.endstops:
             rest_time = self._calc_endstop_rate(mcu_endstop, movepos, speed)
+            self._armed_endstops.append(mcu_endstop)
             wait = mcu_endstop.home_start(print_time, ENDSTOP_SAMPLE_TIME,
                                           ENDSTOP_SAMPLE_COUNT, rest_time,
                                           triggered=triggered)
@@ -113,6 +147,7 @@ class HomingMove:
                 if error is None:
                     error = "Error during homing %s: %s" % (name, str(e))
                 continue
+            self._armed_endstops.remove(mcu_endstop)
             if trigger_time > 0.:
                 trigger_times[name] = trigger_time
             elif check_triggered and error is None:
@@ -143,6 +178,7 @@ class HomingMove:
                                  for s in kin.get_steppers()}
                 haltpos = self.calc_toolhead_pos(halt_kin_spos, over_steps)
             self.toolhead.set_position(haltpos)
+        self._finish_cleanup()
         # Signal homing/probing move complete
         try:
             self.printer.send_event("homing:homing_move_end", self)
