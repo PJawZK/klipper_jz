@@ -270,8 +270,9 @@ class MCU_trsync:
     def set_home_end_time(self, home_end_time):
         self._home_end_clock = self._mcu.print_time_to_clock(home_end_time)
     def stop(self):
-        self._response_trsync.unregister()
-        self._response_trsync = None
+        if self._response_trsync is not None:
+            self._response_trsync.unregister()
+            self._response_trsync = None
         self._trigger_completion = None
         if self._mcu.is_fileoutput():
             return self.REASON_ENDSTOP_HIT
@@ -288,6 +289,7 @@ class TriggerDispatch:
     def __init__(self, mcu):
         self._mcu = mcu
         self._trigger_completion = None
+        self._started = []
         ffi_main, ffi_lib = chelper.get_ffi()
         self._trdispatch = ffi_main.gc(ffi_lib.trdispatch_alloc(), ffi_lib.free)
         self._trsyncs = [MCU_trsync(mcu, self._trdispatch)]
@@ -321,6 +323,7 @@ class TriggerDispatch:
             expire_timeout = TRSYNC_SINGLE_MCU_TIMEOUT
         for i, trsync in enumerate(self._trsyncs):
             report_offset = float(i) / len(self._trsyncs)
+            self._started.append(trsync)
             trsync.start(print_time, report_offset,
                          self._trigger_completion, expire_timeout)
         etrsync = self._trsyncs[0]
@@ -336,7 +339,20 @@ class TriggerDispatch:
     def stop(self):
         ffi_main, ffi_lib = chelper.get_ffi()
         ffi_lib.trdispatch_stop(self._trdispatch)
-        res = [trsync.stop() for trsync in self._trsyncs]
+        started, self._started = self._started, []
+        res = []
+        failure = None
+        for trsync in started:
+            try:
+                res.append(trsync.stop())
+            except Exception as e:
+                if failure is None:
+                    failure = e
+                logging.exception("MCU homing synchronizer stop failed")
+        if failure is not None:
+            raise failure
+        if not res:
+            return MCU_trsync.REASON_HOST_REQUEST
         err_res = [r for r in res if r >= MCU_trsync.REASON_COMMS_TIMEOUT]
         if err_res:
             return err_res[0]
@@ -421,8 +437,8 @@ class MCU_endstop:
             else:
                 self._home_cmd.send_wait_ack(disable)
         finally:
-            if (state != "armed"
-                    or self._dispatch.stop() >= MCU_trsync.REASON_COMMS_TIMEOUT):
+            reason = self._dispatch.stop()
+            if state != "armed" or reason >= MCU_trsync.REASON_COMMS_TIMEOUT:
                 raise self._mcu.get_printer().command_error(
                     "Endstop dispatch cancellation could not be confirmed")
     def query_endstop(self, print_time):
