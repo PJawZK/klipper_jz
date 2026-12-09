@@ -33,6 +33,7 @@ class SerialReader:
         # Sent message notification tracking
         self.last_notify_id = 0
         self.pending_notifications = {}
+        self.connection_epoch = 0
     def _bg_thread(self):
         response = self.ffi_main.new('struct pull_queue_message *')
         while 1:
@@ -43,8 +44,7 @@ class SerialReader:
             if response.notify_id:
                 params = {'#sent_time': response.sent_time,
                           '#receive_time': response.receive_time}
-                completion = self.pending_notifications.pop(response.notify_id)
-                self.reactor.async_complete(completion, params)
+                self._notify_ack(response.notify_id, params)
                 continue
             params = self.msgparser.parse(response.msg[0:count])
             params['#sent_time'] = response.sent_time
@@ -206,6 +206,7 @@ class SerialReader:
         self.ffi_lib.serialqueue_set_clock_est(
             self.serialqueue, freq, conv_time, conv_clock, last_clock)
     def disconnect(self):
+        self.connection_epoch += 1
         if self.serialqueue is not None:
             self.ffi_lib.serialqueue_exit(self.serialqueue)
             if self.background_thread is not None:
@@ -242,14 +243,26 @@ class SerialReader:
     def raw_send(self, cmd, minclock, reqclock, cmd_queue):
         self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue,
                                       cmd, len(cmd), minclock, reqclock, 0)
-    def raw_send_wait_ack(self, cmd, minclock, reqclock, cmd_queue):
+    def _notify_ack(self, notify_id, params):
+        completion = self.pending_notifications.pop(notify_id, None)
+        if completion is not None:
+            self.reactor.async_complete(completion, params)
+
+    def raw_send_wait_ack(self, cmd, minclock, reqclock, cmd_queue, deadline=None):
         self.last_notify_id += 1
         nid = self.last_notify_id
         completion = self.reactor.completion()
         self.pending_notifications[nid] = completion
-        self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue,
-                                      cmd, len(cmd), minclock, reqclock, nid)
-        params = completion.wait()
+        expired = object()
+        try:
+            self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue,
+                                          cmd, len(cmd), minclock, reqclock, nid)
+            params = (completion.wait() if deadline is None
+                      else completion.wait(deadline, expired))
+        finally:
+            self.pending_notifications.pop(nid, None)
+        if params is expired:
+            self._error("Timed out waiting for MCU acknowledgement")
         if params is None:
             self._error("Serial connection closed")
         return params
@@ -310,6 +323,22 @@ class SerialRetryCommand:
         self.serial.register_response(self.handle_callback, name, oid)
     def handle_callback(self, params):
         self.last_params = params
+    def get_response_once(self, cmd, cmd_queue, deadline):
+        reactor = self.serial.get_reactor()
+        completion = reactor.completion()
+        start = reactor.monotonic()
+        def receive(params):
+            if params['#sent_time'] >= start:
+                reactor.async_complete(completion, params)
+        self.serial.register_response(receive, self.name, self.oid)
+        try:
+            self.serial.raw_send_wait_ack(cmd, 0, 0, cmd_queue, deadline)
+            response = completion.wait(deadline)
+            if response is None:
+                raise error("Timed out waiting for '%s' response" % self.name)
+            return response
+        finally:
+            self.serial.register_response(None, self.name, self.oid)
     def get_response(self, cmds, cmd_queue, minclock=0, reqclock=0):
         retries = 5
         retry_delay = .010
