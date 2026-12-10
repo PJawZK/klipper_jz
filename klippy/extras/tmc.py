@@ -463,7 +463,7 @@ class TMCCommandHelper:
 
 # Helper class for "sensorless homing"
 class TMCVirtualPinHelper:
-    def __init__(self, config, mcu_tmc):
+    def __init__(self, config, mcu_tmc, bounded_uart=False):
         self.printer = config.get_printer()
         self.mcu_tmc = mcu_tmc
         self.fields = mcu_tmc.get_fields()
@@ -478,6 +478,7 @@ class TMCVirtualPinHelper:
             self.diag_pin = config.get('diag_pin', None)
             self.diag_pin_field = None
         self.mcu_endstop = None
+        self.bounded_uart = bounded_uart
         # Register virtual_endstop pin
         name_parts = config.get_name().split()
         ppins = self.printer.lookup_object("pins")
@@ -500,13 +501,29 @@ class TMCVirtualPinHelper:
         if self.mcu_endstop not in hmove.get_mcu_endstops():
             return
         restore = {}
+        masks = {}
+        deadline = hmove.preparation_deadline() if self.bounded_uart else None
+        if self.bounded_uart:
+            try:
+                gconf = self.mcu_tmc.read_homing_register("GCONF", deadline)
+            except Exception as error:
+                if getattr(self.mcu_tmc.mcu_uart, "homing_unconfirmed", False):
+                    def fail_cleanup(error=error):
+                        raise error
+                    hmove.add_cleanup(fail_cleanup)
+                raise
+            if gconf is not None:
+                self.fields.registers["GCONF"] = gconf
         setup = {}
         attempted = set()
         def set_field(field, value):
             reg = self.fields.lookup_register(field)
             restore.setdefault(field, self.fields.get_field(field))
+            if reg == "GCONF":
+                masks[reg] = masks.get(reg, 0) | self.fields.all_fields[reg][field]
             setup[reg] = self.fields.set_field(field, value)
-        hmove.add_cleanup(lambda: self._restore_homing_registers(restore, attempted))
+        hmove.add_cleanup(lambda: self._restore_homing_registers(
+            restore, attempted, masks, hmove))
         if self.fields.lookup_register("en_pwm_mode", None) is None:
             # On StallGuard4 drivers, enable stealthChop.
             set_field("tpwmthrs", 0)
@@ -520,8 +537,19 @@ class TMCVirtualPinHelper:
             set_field("thigh", 0)
         for reg, value in setup.items():
             attempted.add(reg)
+            self._write_homing_register(reg, value, deadline, masks, hmove, "prepare")
+    def _write_homing_register(self, reg, value, deadline, masks, hmove, phase):
+        if not self.bounded_uart:
             self.mcu_tmc.set_register(reg, value)
-    def _restore_homing_registers(self, restore, attempted):
+            return
+        try:
+            outcome = self.mcu_tmc.write_homing_register(
+                reg, value, deadline, masks.get(reg, 0))
+        except Exception:
+            hmove.driver_cleanup_results.append((phase, reg, "unconfirmed"))
+            raise
+        hmove.driver_cleanup_results.append((phase, reg, outcome))
+    def _restore_homing_registers(self, restore, attempted, masks, hmove):
         registers = {}
         for field, value in restore.items():
             reg = self.fields.lookup_register(field)
@@ -531,7 +559,8 @@ class TMCVirtualPinHelper:
             if reg not in attempted:
                 continue
             try:
-                self.mcu_tmc.set_register(reg, value)
+                deadline = hmove.cleanup_deadline() if self.bounded_uart else None
+                self._write_homing_register(reg, value, deadline, masks, hmove, "restore")
             except Exception as e:
                 logging.exception("Unable to restore TMC homing register %s", reg)
                 failed = e
