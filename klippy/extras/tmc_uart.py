@@ -170,20 +170,26 @@ class MCU_TMC_uart_bitbang:
         if data != encoded_data:
             return None
         return val
-    def reg_read(self, instance_id, addr, reg):
+    def reg_read(self, instance_id, addr, reg, deadline=None):
         if self.analog_mux is not None:
             self.analog_mux.activate(instance_id)
         msg = self._encode_read(0xf5, addr, reg)
-        params = self.tmcuart_send_cmd.send([self.oid, msg, 10])
+        data = [self.oid, msg, 10]
+        params = (self.tmcuart_send_cmd.send(data) if deadline is None
+                  else self.tmcuart_send_cmd.send_bounded(data, deadline))
         return self._decode_read(reg, params['read'])
-    def reg_write(self, instance_id, addr, reg, val, print_time=None):
+    def reg_write(self, instance_id, addr, reg, val, print_time=None, deadline=None):
         minclock = 0
         if print_time is not None:
             minclock = self.mcu.print_time_to_clock(print_time)
         if self.analog_mux is not None:
             self.analog_mux.activate(instance_id)
         msg = self._encode_write(0xf5, addr, reg | 0x80, val)
-        self.tmcuart_send_cmd.send([self.oid, msg, 0], minclock=minclock)
+        data = [self.oid, msg, 0]
+        if deadline is None:
+            self.tmcuart_send_cmd.send(data, minclock=minclock)
+        else:
+            self.tmcuart_send_cmd.send_bounded(data, deadline)
 
 # Lookup a (possibly shared) tmc uart
 def lookup_tmc_uart_bitbang(config, max_addr):
@@ -251,5 +257,50 @@ class MCU_TMC_uart:
                     return
         raise self.printer.command_error(
             "Unable to write tmc uart '%s' register %s" % (self.name, reg_name))
+    def _homing_read(self, reg_name, deadline):
+        reply = self.mcu_uart.reg_read(self.instance_id, self.addr,
+                                       self.name_to_reg[reg_name], deadline)
+        value = reply
+        if value is None:
+            raise self.printer.command_error("Invalid TMC homing UART response")
+        return value
+    def _check_homing_bus(self):
+        if getattr(self.mcu_uart, "homing_unconfirmed", False):
+            raise self.printer.command_error("TMC homing UART response unconfirmed")
+        if self.mutex.test():
+            raise self.printer.command_error("TMC homing UART bus is busy")
+    def read_homing_register(self, reg_name, deadline):
+        if self.printer.get_start_args().get("debugoutput") is not None:
+            return None
+        self._check_homing_bus()
+        with self.mutex:
+            try:
+                return self._homing_read(reg_name, deadline)
+            except Exception:
+                self.mcu_uart.homing_unconfirmed = True
+                self.ifcnt = None
+                raise
+    def write_homing_register(self, reg_name, value, deadline, mask=0):
+        if self.printer.get_start_args().get("debugoutput") is not None:
+            self.set_register(reg_name, value)
+            return "file_output"
+        self._check_homing_bus()
+        with self.mutex:
+            try:
+                before = self._homing_read("IFCNT", deadline)
+                self.mcu_uart.reg_write(self.instance_id, self.addr,
+                                        self.name_to_reg[reg_name], value,
+                                        deadline=deadline)
+                self.ifcnt = self._homing_read("IFCNT", deadline)
+                if self.ifcnt != (before + 1) & 0xff:
+                    raise self.printer.command_error("TMC homing UART write unconfirmed")
+                actual = self._homing_read(reg_name, deadline) if mask else 0
+            except Exception:
+                self.mcu_uart.homing_unconfirmed = True
+                self.ifcnt = None
+                raise
+        if (actual ^ value) & mask:
+            raise self.printer.command_error("TMC homing register readback mismatch")
+        return "readback_verified" if mask else "write_acknowledged"
     def get_tmc_frequency(self):
         return self.tmc_frequency

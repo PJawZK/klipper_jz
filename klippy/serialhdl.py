@@ -249,11 +249,14 @@ class SerialReader:
             self.reactor.async_complete(completion, params)
 
     def raw_send_wait_ack(self, cmd, minclock, reqclock, cmd_queue, deadline=None):
+        if deadline is not None and self.reactor.monotonic() >= deadline:
+            self._error("MCU acknowledgement deadline exhausted")
         self.last_notify_id += 1
         nid = self.last_notify_id
         completion = self.reactor.completion()
         self.pending_notifications[nid] = completion
         expired = object()
+        epoch = self.connection_epoch if deadline is not None else None
         try:
             self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue,
                                           cmd, len(cmd), minclock, reqclock, nid)
@@ -262,7 +265,8 @@ class SerialReader:
         finally:
             self.pending_notifications.pop(nid, None)
         if (params is expired or (deadline is not None and params is not None
-                                  and params['#receive_time'] > deadline)):
+                                  and (params['#receive_time'] > deadline
+                                       or self.connection_epoch != epoch))):
             self._error("Timed out waiting for MCU acknowledgement")
         if params is None:
             self._error("Serial connection closed")
@@ -328,14 +332,19 @@ class SerialRetryCommand:
         reactor = self.serial.get_reactor()
         completion = reactor.completion()
         start = reactor.monotonic()
+        epoch = self.serial.connection_epoch
         def receive(params):
-            if params['#sent_time'] >= start:
+            if (self.serial.connection_epoch == epoch
+                    and start <= params['#sent_time'] <= params['#receive_time'] <= deadline):
                 reactor.async_complete(completion, params)
         self.serial.register_response(receive, self.name, self.oid)
         try:
+            if start >= deadline:
+                raise error("MCU query deadline exhausted")
             self.serial.raw_send_wait_ack(cmd, 0, 0, cmd_queue, deadline)
             response = completion.wait(deadline)
-            if response is None or response['#receive_time'] > deadline:
+            if (response is None or response['#receive_time'] > deadline
+                    or self.serial.connection_epoch != epoch):
                 raise error("Timed out waiting for '%s' response" % self.name)
             return response
         finally:
