@@ -276,7 +276,7 @@ class MCU_trsync:
                                           reqclock=clock)
     def set_home_end_time(self, home_end_time):
         self._home_end_clock = self._mcu.print_time_to_clock(home_end_time)
-    def stop(self):
+    def stop(self, deadline=None):
         if self._response_trsync is not None:
             self._response_trsync.unregister()
             self._response_trsync = None
@@ -284,9 +284,15 @@ class MCU_trsync:
         if self._mcu.is_fileoutput():
             return self.REASON_ENDSTOP_HIT
         reactor = self._mcu.get_printer().get_reactor()
-        deadline = reactor.monotonic() + RetryAsyncCommand.TIMEOUT_TIME
+        if deadline is None:
+            deadline = reactor.monotonic() + RetryAsyncCommand.TIMEOUT_TIME
         params = self._trsync_query_cmd.send_bounded(
             [self._oid, self.REASON_HOST_REQUEST], deadline)
+        if (params['can_trigger'] or params['trigger_reason'] not in (
+                self.REASON_ENDSTOP_HIT, self.REASON_HOST_REQUEST,
+                self.REASON_PAST_END_TIME)):
+            raise self._mcu.get_printer().command_error(
+                "MCU homing synchronizer stop could not be confirmed")
         for s in self._steppers:
             s.note_homing_end(deadline)
         return params['trigger_reason']
@@ -352,7 +358,7 @@ class TriggerDispatch:
         expired = object()
         if self._trigger_completion.wait(deadline, expired) is expired:
             raise self._mcu.get_printer().command_error("Homing trigger wait timed out")
-    def stop(self):
+    def stop(self, deadline=None):
         ffi_main, ffi_lib = chelper.get_ffi()
         ffi_lib.trdispatch_stop(self._trdispatch)
         started, self._started = self._started, []
@@ -360,9 +366,14 @@ class TriggerDispatch:
         if started:
             self.stop_results = []
         failure = None
-        for trsync in started:
+        for index, trsync in enumerate(started):
             try:
-                reason = trsync.stop()
+                if deadline is None:
+                    reason = trsync.stop()
+                else:
+                    now = self._mcu.get_printer().get_reactor().monotonic()
+                    slice_end = min(deadline, now + (deadline - now) / (len(started) - index))
+                    reason = trsync.stop(slice_end)
                 res.append(reason)
                 self.stop_results.append((trsync.get_mcu().get_name(), reason, None))
             except Exception as e:
@@ -429,11 +440,14 @@ class MCU_endstop:
              self._dispatch.get_oid(), MCU_trsync.REASON_ENDSTOP_HIT],
             reqclock=clock)
         return trigger_completion
-    def home_wait(self, home_end_time):
+    def home_wait(self, home_end_time, cleanup_deadline=None):
         self._dispatch.wait_end(home_end_time)
-        self._home_cmd.send([self._oid, 0, 0, 0, 0, 0, 0, 0])
+        reactor = self._mcu.get_printer().get_reactor()
+        deadline = (cleanup_deadline() if cleanup_deadline is not None
+                    else reactor.monotonic() + RetryAsyncCommand.TIMEOUT_TIME)
+        self._disable(0.5 * (reactor.monotonic() + deadline))
         self._home_state = "dispatch stopping"
-        res = self._dispatch.stop()
+        res = self._dispatch.stop(deadline)
         self._home_state = "idle"
         if res >= MCU_trsync.REASON_COMMS_TIMEOUT:
             printer = self._mcu.get_printer()
@@ -443,24 +457,27 @@ class MCU_endstop:
             return 0.
         if self._mcu.is_fileoutput():
             return home_end_time
-        params = self._query_cmd.send([self._oid])
+        params = self._query_cmd.send_bounded([self._oid], deadline)
         next_clock = self._mcu.clock32_to_clock64(params['next_clock'])
         return self._mcu.clock_to_print_time(next_clock - self._rest_ticks)
-    def home_cancel(self):
+    def _disable(self, deadline):
+        disable = [self._oid, 0, 0, 0, 0, 0, 0, 0]
+        if self._mcu.is_fileoutput():
+            self._home_cmd.send(disable)
+        else:
+            self._home_cmd.send_wait_ack(disable, deadline=deadline)
+    def home_cancel(self, deadline=None):
         state = self._home_state
         if state == "idle":
             return
         self._home_state = "idle"
+        reactor = self._mcu.get_printer().get_reactor()
+        if deadline is None:
+            deadline = reactor.monotonic() + RetryAsyncCommand.TIMEOUT_TIME
         try:
-            disable = [self._oid, 0, 0, 0, 0, 0, 0, 0]
-            if self._mcu.is_fileoutput():
-                self._home_cmd.send(disable)
-            else:
-                reactor = self._mcu.get_printer().get_reactor()
-                deadline = reactor.monotonic() + RetryAsyncCommand.TIMEOUT_TIME
-                self._home_cmd.send_wait_ack(disable, deadline=deadline)
+            self._disable(min(deadline, 0.5 * (reactor.monotonic() + deadline)))
         finally:
-            reason = self._dispatch.stop()
+            reason = self._dispatch.stop(deadline)
             if state != "armed" or reason >= MCU_trsync.REASON_COMMS_TIMEOUT:
                 raise self._mcu.get_printer().command_error(
                     "Endstop dispatch cancellation could not be confirmed")
@@ -882,6 +899,7 @@ class MCUConnectHelper:
     def get_restart_helper(self):
         return self._restart_helper
     def _handle_shutdown(self, params):
+        self._serial.connection_epoch += 1
         if self._is_shutdown:
             return
         self._is_shutdown = True
@@ -895,6 +913,7 @@ class MCUConnectHelper:
                              "event_type": event_type,
                              "shutdown_clock": shutdown_clock})
     def _handle_starting(self, params):
+        self._serial.connection_epoch += 1
         if not self._is_shutdown:
             self._printer.invoke_async_shutdown("MCU '%s' spontaneous restart"
                                                 % (self._name,))

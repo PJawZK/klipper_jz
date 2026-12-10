@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging, math
+import mcu
 
 HOMING_START_DELAY = 0.001
 ENDSTOP_SAMPLE_TIME = .000015
@@ -53,6 +54,9 @@ class HomingMove:
         self.stepper_positions = []
         self._armed_endstops = []
         self._cleanup = []
+        self._prepare_until = None
+        self._cleanup_until = None
+        self.driver_cleanup_results = []
     def _position(self):
         if self._homing_ref is None:
             return self.toolhead.get_position()
@@ -81,6 +85,20 @@ class HomingMove:
         cpos = kin.calc_position(kin_spos)
         return [cp if cp is not None else tp
                 for cp, tp in zip(cpos, thpos[:3])] + thpos[3:]
+    def _transport_deadline(self):
+        return (self.printer.get_reactor().monotonic()
+                + mcu.RetryAsyncCommand.TIMEOUT_TIME)
+    def preparation_deadline(self):
+        if self._prepare_until is None:
+            self._prepare_until = self._transport_deadline()
+        return self._prepare_until
+    def cleanup_deadline(self):
+        if self._cleanup_until is None:
+            self._cleanup_until = self._transport_deadline()
+        return self._cleanup_until
+    def endstop_deadline(self):
+        # Reserve half the shared cleanup window for driver restoration.
+        return self.cleanup_deadline() - 0.5 * mcu.RetryAsyncCommand.TIMEOUT_TIME
     def add_cleanup(self, callback):
         self._cleanup.append(callback)
     def _finish_cleanup(self):
@@ -91,7 +109,10 @@ class HomingMove:
                 if cancel is None:
                     raise self.printer.command_error(
                         "Interrupted endstop does not support cancellation")
-                cancel()
+                if isinstance(endstop, mcu.MCU_endstop):
+                    cancel(self.endstop_deadline())
+                else:
+                    cancel()
             except Exception as e:
                 logging.exception("Homing endstop cancellation failed")
                 failed = e
@@ -185,7 +206,10 @@ class HomingMove:
         move_end_print_time = self.toolhead.get_last_move_time()
         for mcu_endstop, name in self.endstops:
             try:
-                trigger_time = mcu_endstop.home_wait(move_end_print_time)
+                if isinstance(mcu_endstop, mcu.MCU_endstop):
+                    trigger_time = mcu_endstop.home_wait(move_end_print_time, self.endstop_deadline)
+                else:
+                    trigger_time = mcu_endstop.home_wait(move_end_print_time)
             except self.printer.command_error as e:
                 if error is None:
                     error = "Error during homing %s: %s" % (name, str(e))
