@@ -349,14 +349,15 @@ class SerialRetryCommand:
         self.serial.register_response(self.handle_callback, name, oid)
     def handle_callback(self, params):
         self.last_params = params
-    def get_response_once(self, cmd, cmd_queue, deadline):
+    def get_response_once(self, cmd, cmd_queue, deadline, accept=None):
         reactor = self.serial.get_reactor()
         completion = reactor.completion()
         start = reactor.monotonic()
         epoch = self.serial.connection_epoch
         def receive(params):
             if (self.serial.connection_epoch == epoch
-                    and start <= params['#sent_time'] <= params['#receive_time'] <= deadline):
+                    and start <= params['#sent_time'] <= params['#receive_time'] <= deadline
+                    and (accept is None or accept(params))):
                 reactor.async_complete(completion, params)
         self.serial.register_response(receive, self.name, self.oid)
         try:

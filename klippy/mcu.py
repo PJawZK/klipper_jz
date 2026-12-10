@@ -101,11 +101,11 @@ class CommandQueryWrapper:
     def send(self, data=(), minclock=0, reqclock=0, retry=True):
         return self._do_send([self._cmd.encode(data)], minclock, reqclock,
                              retry)
-    def send_bounded(self, data, deadline):
+    def send_bounded(self, data, deadline, accept=None):
         cmd = self._cmd.encode(data)
         helper = serialhdl.SerialRetryCommand(self._serial, self._response, self._oid)
         try:
-            return helper.get_response_once(cmd, self._cmd_queue, deadline)
+            return helper.get_response_once(cmd, self._cmd_queue, deadline, accept)
         except serialhdl.error as e:
             raise self._error(str(e))
     def send_with_preface(self, preface_cmd, preface_data=(), data=(),
@@ -287,7 +287,8 @@ class MCU_trsync:
         if deadline is None:
             deadline = reactor.monotonic() + RetryAsyncCommand.TIMEOUT_TIME
         params = self._trsync_query_cmd.send_bounded(
-            [self._oid, self.REASON_HOST_REQUEST], deadline)
+            [self._oid, self.REASON_HOST_REQUEST], deadline,
+            accept=lambda state: state['clock'] == 0)
         if (params['can_trigger'] or params['trigger_reason'] not in (
                 self.REASON_ENDSTOP_HIT, self.REASON_HOST_REQUEST,
                 self.REASON_PAST_END_TIME)):
